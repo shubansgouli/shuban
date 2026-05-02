@@ -1,0 +1,7 @@
+{
+  "name": "SmartHealth",
+  "description": "Mobile-first clinical identity and personal health repository. Secure medical record management with AI-powered insights and smart health reminders.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}

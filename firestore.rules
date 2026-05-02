@@ -1,0 +1,117 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // 0. Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Role check (requires a document read, use sparingly)
+    function getUserRole(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)).data.role;
+    }
+
+    function isDoctor() {
+      return isSignedIn() && getUserRole(request.auth.uid) == 'doctor';
+    }
+
+    function hasActiveAccess(patientId, doctorId, requiredPermission) {
+      // Access record ID is deterministic: patientId_doctorId
+      let accessDoc = get(/databases/$(database)/documents/access_controls/$(patientId + '_' + doctorId));
+      return accessDoc != null && 
+             accessDoc.data.status == 'active' && 
+             (accessDoc.data.permissions == 'edit' || accessDoc.data.permissions == requiredPermission);
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Users
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isDoctor(); // Doctors can get patient profiles to see blood group etc.
+      
+      function isValidUser(data) {
+        return data.keys().hasAll(['uid', 'email', 'name', 'role']) &&
+               data.uid == request.auth.uid &&
+               data.name is string && data.name.size() < 100 &&
+               data.role in ['patient', 'doctor', 'admin'] &&
+               (!('bloodGroup' in data) || data.bloodGroup is string);
+      }
+
+      allow create: if isOwner(userId) && isValidUser(incoming());
+      
+      allow update: if isOwner(userId) && isValidUser(incoming()) && (
+        // Prevent role escalation
+        incoming().role == existing().role
+      );
+    }
+
+    // 2. Medical Records (Subcollection of User)
+    match /users/{patientId}/records/{recordId} {
+      function isValidRecord(data) {
+        return data.keys().hasAll(['patientId', 'title', 'type', 'date']) &&
+               data.patientId == patientId &&
+               data.title is string && data.title.size() < 200 &&
+               data.type in ['prescription', 'report', 'history', 'other'];
+      }
+
+      allow read: if isOwner(patientId) || (isSignedIn() && hasActiveAccess(patientId, request.auth.uid, 'view'));
+      
+      allow create: if (isOwner(patientId) || (isSignedIn() && hasActiveAccess(patientId, request.auth.uid, 'edit'))) && isValidRecord(incoming());
+      
+      allow update: if (isOwner(patientId) || (isSignedIn() && hasActiveAccess(patientId, request.auth.uid, 'edit'))) && 
+                       isValidRecord(incoming()) &&
+                       incoming().patientId == existing().patientId;
+
+      allow delete: if isOwner(patientId);
+    }
+
+    // 3. Reminders
+    match /users/{patientId}/reminders/{reminderId} {
+      allow read, write: if isOwner(patientId);
+    }
+
+    // 4. Access Controls
+    match /access_controls/{accessId} {
+      // ID pattern: patientId_doctorId
+      function isValidAccess(data) {
+        return data.keys().hasAll(['patientId', 'doctorId', 'permissions', 'status']) &&
+               data.status in ['pending', 'active', 'revoked'] &&
+               data.permissions in ['view', 'edit'];
+      }
+
+      allow get: if isSignedIn() && (request.auth.uid == incoming().patientId || request.auth.uid == incoming().doctorId);
+      allow list: if isSignedIn() && (resource.data.patientId == request.auth.uid || resource.data.doctorId == request.auth.uid);
+      
+      allow create: if isSignedIn() && (request.auth.uid == incoming().patientId) && isValidAccess(incoming());
+      
+      allow update: if isSignedIn() && (request.auth.uid == existing().patientId) && isValidAccess(incoming()) && (
+        incoming().patientId == existing().patientId &&
+        incoming().doctorId == existing().doctorId
+      );
+    }
+  }
+}
